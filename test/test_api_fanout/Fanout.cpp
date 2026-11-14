@@ -1,4 +1,5 @@
 #include "DebugConfiguration.h"
+#include "DeferredSessionClose.h"
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "PhoneAPI.h"
@@ -595,6 +596,103 @@ void test_session_handoff_queue_bounds_and_disconnect(void)
     TEST_ASSERT_FALSE(r.closeFirst);
 }
 
+// Drives a DeferredSessionClose exactly like the nRF52 BluetoothPhoneAPI: callbacks go through runSerialized, the
+// disconnect callback only calls requestClose, and the main task's runOnce calls runPendingClose.
+class DeferredCloseTestPhoneAPI : public PhoneAPI
+{
+  public:
+    DeferredCloseTestPhoneAPI() { api_type = TYPE_BLE; }
+    DeferredSessionClose session;
+    int closes = 0;
+
+    void closeSession()
+    {
+        closes++;
+        close();
+    }
+    void writeWantConfig(uint32_t nonce)
+    {
+        meshtastic_ToRadio tr = meshtastic_ToRadio_init_zero;
+        tr.which_payload_variant = meshtastic_ToRadio_want_config_id_tag;
+        tr.want_config_id = nonce;
+        uint8_t buf[meshtastic_ToRadio_size];
+        size_t len = pb_encode_to_bytes(buf, sizeof(buf), &meshtastic_ToRadio_msg, &tr);
+        session.runSerialized([this] { closeSession(); }, [this, &buf, len] { return handleToRadio(buf, len); });
+    }
+    bool mainTaskRunOnce()
+    {
+        return session.runPendingClose([this] { closeSession(); });
+    }
+
+  protected:
+    bool checkIsConnected() override { return true; }
+};
+
+// nRF52 BLE disconnect (meera review of PR #1): the Bluefruit disconnect callback runs on its own task and used to call
+// PhoneAPI::close() directly, racing getFromRadio()/handleToRadio() on the BLE task (double release of packetForPhone).
+// Pins that a disconnect reported in the middle of a serialized operation never closes inline, that the main task then
+// closes exactly once, and that the fanout slot is released.
+void test_nrf52_disconnect_during_operation_defers_close_to_main_task(void)
+{
+    MeshService meshService;
+    MeshService *previousService = service;
+    service = &meshService;
+
+    {
+        DeferredCloseTestPhoneAPI ble;
+        ble.writeWantConfig(1);
+        TEST_ASSERT_TRUE(ble.isConnected());
+        meshService.sendToPhone(allocDecodedPacket(1401, NODENUM_BROADCAST));
+
+        int closesSeenInside = -1;
+        ble.session.runSerialized([&ble] { ble.closeSession(); },
+                                  [&ble, &closesSeenInside] {
+                                      ble.session.requestClose(); // Bluefruit callback task, mid getFromRadio
+                                      closesSeenInside = ble.closes;
+                                      return 0;
+                                  });
+        TEST_ASSERT_EQUAL(0, closesSeenInside);
+        TEST_ASSERT_EQUAL(0, ble.closes);
+        TEST_ASSERT_TRUE(ble.isConnected());
+
+        TEST_ASSERT_TRUE(ble.mainTaskRunOnce());
+        TEST_ASSERT_EQUAL(1, ble.closes);
+        TEST_ASSERT_FALSE(ble.isConnected());
+        TEST_ASSERT_EQUAL_UINT32(0u, meshService.api_state_mask);
+        TEST_ASSERT_FALSE(ble.mainTaskRunOnce());
+        TEST_ASSERT_EQUAL(1, ble.closes);
+    }
+
+    service = previousService;
+}
+
+// nRF52 BLE reconnect whose first ToRadio arrives before the main task ran: the old session is closed first (its queued
+// packet dropped), the new session starts clean, and the main task then finds nothing left to close.
+void test_nrf52_reconnect_before_main_task_closes_old_session_first(void)
+{
+    MeshService meshService;
+    MeshService *previousService = service;
+    service = &meshService;
+
+    {
+        DeferredCloseTestPhoneAPI ble;
+        ble.writeWantConfig(1);
+        meshService.sendToPhone(allocDecodedPacket(1402, NODENUM_BROADCAST)); // queued for the old session
+
+        ble.session.requestClose(); // disconnect
+        ble.writeWantConfig(2);     // new connection, before the main task ran
+        TEST_ASSERT_EQUAL(1, ble.closes);
+        TEST_ASSERT_TRUE(ble.isConnected());
+        TEST_ASSERT_NULL(meshService.getForPhone(&ble));
+        TEST_ASSERT_FALSE(ble.mainTaskRunOnce());
+        TEST_ASSERT_EQUAL(1, ble.closes);
+        TEST_ASSERT_TRUE(ble.isConnected());
+    }
+
+    TEST_ASSERT_EQUAL_UINT32(0u, meshService.api_state_mask);
+    service = previousService;
+}
+
 // 2: a packet replayed from the store-and-forward history reaches every registered client, not just the first poller.
 void test_store_forward_packet_fanned_out_to_every_client(void)
 {
@@ -912,6 +1010,8 @@ void setup()
     RUN_TEST(test_client_sent_packet_reaches_other_clients_only);
     RUN_TEST(test_ble_reconnect_before_runonce_closes_old_session_first);
     RUN_TEST(test_session_handoff_queue_bounds_and_disconnect);
+    RUN_TEST(test_nrf52_disconnect_during_operation_defers_close_to_main_task);
+    RUN_TEST(test_nrf52_reconnect_before_main_task_closes_old_session_first);
     RUN_TEST(test_store_forward_packet_fanned_out_to_every_client);
     RUN_TEST(test_store_forward_gated_on_live_client_with_room);
 #if !MESHTASTIC_EXCLUDE_STOREFORWARD

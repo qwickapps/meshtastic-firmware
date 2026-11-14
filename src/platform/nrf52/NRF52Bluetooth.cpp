@@ -3,8 +3,10 @@
 #include "BluetoothCommon.h"
 #include "HardwareRNG.h"
 #include "PowerFSM.h"
+#include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "main.h"
+#include "mesh/DeferredSessionClose.h"
 #include "mesh/PhoneAPI.h"
 #include "mesh/mesh-pb-constants.h"
 #include <bluefruit.h>
@@ -35,8 +37,47 @@ static uint8_t lastToRadio[MAX_TO_FROM_RADIO_SIZE];
 static uint16_t connectionHandle;
 static bool passkeyShowing;
 
-class BluetoothPhoneAPI : public PhoneAPI
+class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
 {
+  public:
+    // The disconnect callback runs on the Bluefruit callback task, getFromRadio/handleToRadio on the BLE task: close via this.
+    DeferredSessionClose session;
+
+    void closeSession()
+    {
+        LOG_INFO("BLE: close phone API session of disconnected client");
+        close();
+        // Else the new connection's first ToRadio could be dropped as a dup. FromRadio is refilled on every offset-0 read.
+        memset(lastToRadio, 0, sizeof(lastToRadio));
+    }
+
+    size_t serializedGetFromRadio(uint8_t *buf)
+    {
+        return session.runSerialized([this] { closeSession(); }, [this, buf] { return getFromRadio(buf); });
+    }
+
+    void serializedHandleToRadio(const uint8_t *data, uint16_t len)
+    {
+        session.runSerialized([this] { closeSession(); },
+                              [this, data, len] {
+                                  if (memcmp(lastToRadio, data, len) != 0) {
+                                      LOG_DEBUG("New ToRadio packet");
+                                      memcpy(lastToRadio, data, len);
+                                      handleToRadio(data, len);
+                                  } else {
+                                      LOG_DEBUG("Drop dup ToRadio packet we just saw");
+                                  }
+                              });
+    }
+
+  protected:
+    // Main task: close a disconnected session even if no reconnect ever arrives.
+    virtual int32_t runOnce() override
+    {
+        session.runPendingClose([this] { closeSession(); });
+        return INT32_MAX;
+    }
+
     /**
      * Subclasses can use this as a hook to provide custom notifications for their transport (i.e. bluetooth notifies)
      */
@@ -52,7 +93,7 @@ class BluetoothPhoneAPI : public PhoneAPI
     virtual bool checkIsConnected() override { return Bluefruit.connected(connectionHandle); }
 
   public:
-    BluetoothPhoneAPI() { api_type = TYPE_BLE; }
+    BluetoothPhoneAPI() : concurrency::OSThread("NRF52Bluetooth") { api_type = TYPE_BLE; }
 };
 
 static BluetoothPhoneAPI *bluetoothPhoneAPI;
@@ -79,11 +120,11 @@ void onDisconnect(uint16_t conn_handle, uint8_t reason)
 {
     LOG_INFO("BLE Disconnected, reason = 0x%x", reason);
     if (bluetoothPhoneAPI) {
-        bluetoothPhoneAPI->close();
+        // Do not close() here: the BLE task may be inside getFromRadio(). The main task or the next session operation closes.
+        bluetoothPhoneAPI->session.requestClose();
+        bluetoothPhoneAPI->setIntervalFromNow(0);
+        concurrency::mainDelay.interrupt();
     }
-
-    // Clear the last ToRadio packet buffer to avoid rejecting first packet from new connection
-    memset(lastToRadio, 0, sizeof(lastToRadio));
 
     // Notify UI (or any other interested firmware components)
     meshtastic::BluetoothStatus newStatus(meshtastic::BluetoothStatus::ConnectionState::DISCONNECTED);
@@ -157,7 +198,7 @@ void onFromRadioAuthorize(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_e
 {
     if (request->offset == 0) {
         // If the read is long, we will get multiple authorize invocations - we only populate data on the first
-        size_t numBytes = bluetoothPhoneAPI->getFromRadio(fromRadioBytes);
+        size_t numBytes = bluetoothPhoneAPI->serializedGetFromRadio(fromRadioBytes);
         // Someone is going to read our value as soon as this callback returns.  So fill it with the next message in the queue
         // or make empty if the queue is empty
         fromRadio.write(fromRadioBytes, numBytes);
@@ -170,13 +211,7 @@ void onFromRadioAuthorize(uint16_t conn_hdl, BLECharacteristic *chr, ble_gatts_e
 void onToRadioWrite(uint16_t conn_hdl, BLECharacteristic *chr, uint8_t *data, uint16_t len)
 {
     LOG_INFO("toRadioWriteCb data %p, len %u", data, len);
-    if (memcmp(lastToRadio, data, len) != 0) {
-        LOG_DEBUG("New ToRadio packet");
-        memcpy(lastToRadio, data, len);
-        bluetoothPhoneAPI->handleToRadio(data, len);
-    } else {
-        LOG_DEBUG("Drop dup ToRadio packet we just saw");
-    }
+    bluetoothPhoneAPI->serializedHandleToRadio(data, len);
 }
 
 void setupMeshService(void)
